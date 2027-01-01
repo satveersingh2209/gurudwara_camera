@@ -104,7 +104,7 @@ async function unpack(b64){
   return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
 }
 function hangup(){clearTimeout(retry);clearTimeout(timer);events?.close();pc?.close();pc=null}
-function again(){if(!wanted)return;say('Dobara jud raha hai...');clearTimeout(retry);retry=setTimeout(connect,3000)}
+function again(why){if(!wanted)return;say((why||'Connection toota')+'. Dobara koshish...');clearTimeout(retry);retry=setTimeout(connect,3000)}
 
 async function connect(){
   hangup();
@@ -116,10 +116,11 @@ async function connect(){
   peer.onconnectionstatechange=()=>{
     if(peer!==pc)return;
     if(peer.connectionState==='connected'){clearTimeout(timer);say('LIVE, server se juda hai')}
-    if(['failed','disconnected'].includes(peer.connectionState))again();
+    if(['failed','disconnected'].includes(peer.connectionState))again('Wi-Fi par video nahi juda (E4)');
   };
   say('Server ko dhoondh raha hai...');
-  timer=setTimeout(again,15000);
+  let stage='ntfy.sh tak nahi pahunch pa rahe (E1)';
+  timer=setTimeout(()=>again(stage),15000);
   try{
     await peer.setLocalDescription(await peer.createOffer());
     await new Promise(done=>{
@@ -127,11 +128,12 @@ async function connect(){
       setTimeout(done,2000);
     });
     events=new EventSource(topic+'-a/sse');
-    await new Promise((ok,no)=>{events.onopen=ok;setTimeout(no,6000)});
+    await new Promise((ok,no)=>{events.onopen=ok;setTimeout(no,8000)});
     events.onmessage=async m=>{
       const [to,data]=JSON.parse(m.data).message.split(' ');
       if(to!==id||peer!==pc)return;
       events.close();
+      stage='Server ka jawab aaya, par Wi-Fi par video nahi juda (E4)';
       await peer.setRemoteDescription({type:'answer',sdp:await unpack(data)});
       const p=sender.getParameters();
       if(p.encodings?.length){
@@ -141,8 +143,9 @@ async function connect(){
       }
     };
     const sent=await fetch(topic+'-o',{method:'POST',body:id+' '+await pack(peer.localDescription.sdp)});
-    if(!sent.ok)throw 0;
-  }catch(e){again()}
+    if(!sent.ok){stage='ntfy.sh ne message roka, error '+sent.status+' (E2)';throw 0}
+    if(stage.includes('E1'))stage='Server se jawab nahi aaya (E3)';
+  }catch(e){again(stage)}
 }
 
 $('start').onclick=async()=>{if(await camera())$('start').hidden=true};
