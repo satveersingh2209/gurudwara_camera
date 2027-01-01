@@ -8,7 +8,7 @@
 :root{--ink:#000;--panel:rgba(12,20,45,.78);--text:#fff;--saffron:#ff9d1c;--rec:#e5323b}
 *{box-sizing:border-box;margin:0;font:600 15px -apple-system,sans-serif;color:var(--text);-webkit-user-select:none;user-select:none}
 body{background:var(--ink);overflow:hidden;position:fixed;inset:0}
-video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
 .bar{position:absolute;left:env(safe-area-inset-left);right:env(safe-area-inset-right);display:flex;gap:8px;padding:8px;flex-wrap:wrap;align-items:center;justify-content:center}
 #top{top:env(safe-area-inset-top)}#bottom{bottom:env(safe-area-inset-bottom)}
 button,select,input,#status{background:var(--panel);border:1px solid #ffffff33;border-radius:8px;padding:10px 12px}
@@ -22,6 +22,7 @@ input{width:11em;-webkit-user-select:text;user-select:text;font-size:16px}
 </head>
 <body>
 <video id="view" autoplay muted playsinline></video>
+<canvas id="zoomed" hidden></canvas>
 <div class="bar" id="top">
   <span id="status">Start camera dabaiye</span>
   <select id="quality"><option value="720">720p</option><option value="1080" selected>1080p</option><option value="480">480p</option></select>
@@ -38,36 +39,50 @@ input{width:11em;-webkit-user-select:text;user-select:text;font-size:16px}
   <button id="rec">Record</button>
   <button id="save" hidden>Save video</button>
 </div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 const say=t=>$('status').textContent=t;
 let stream,track,pc,events,recorder,file,facing='environment',wanted=false,retry,timer;
-let zoom=1,minZ=1,maxZ=1,speed=0,target=0,busy=false,last=0;
+let cam,digital=false,zoom=1,minZ=1,maxZ=1,speed=0,target=0,busy=false,last=0;
+if(!window.CompressionStream)$('quality').value='720';
 try{$('code').value=localStorage.getItem('code')||''}catch(e){}
 
 async function camera(){
   const h=+$('quality').value;
-  stream?.getTracks().forEach(t=>t.stop());
+  cam?.getTracks().forEach(t=>t.stop());
+  if(digital)stream?.getTracks().forEach(t=>t.stop());
   try{
-    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,
+    cam=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,
       width:{ideal:h===480?854:h*16/9},height:{ideal:h},frameRate:{ideal:+$('fps').value}}});
   }catch(e){say('Camera nahi khula. Safari me camera Allow kijiye');return false}
+  const view=$('view');
+  view.srcObject=cam;
+  await view.play().catch(()=>{});
+  const c=cam.getVideoTracks()[0].getCapabilities?.()||{};
+  digital=!c.zoom;
+  $('zoomed').hidden=!digital;
+  if(digital){draw();stream=$('zoomed').captureStream(+$('fps').value)}else stream=cam;
   track=stream.getVideoTracks()[0];
   track.contentHint='detail';
-  $('view').srcObject=stream;
-  const c=track.getCapabilities?.()||{};
-  minZ=c.zoom?.min||1;maxZ=Math.min(c.zoom?.max||1,8);zoom=Math.max(1,minZ);
+  minZ=c.zoom?.min||1;maxZ=digital?4:Math.min(c.zoom.max,8);zoom=Math.max(1,minZ);
   $('zoom').textContent=zoom.toFixed(1)+'×';
   $('rocker').hidden=maxZ<=minZ;
   $('torch').hidden=!c.torch;
   const sender=pc?.getSenders()[0];
   if(sender)await sender.replaceTrack(track);
-  say(maxZ<=minZ?'Camera ready. Zoom ke liye iOS update kijiye':'Camera ready');
+  say(digital?'Camera ready (digital zoom)':'Camera ready');
   navigator.wakeLock?.request('screen').catch(()=>{});
   return true;
 }
 
 /* Rocker zoom: distance from the middle sets the speed, with gentle start and stop. */
+function draw(){
+  const v=$('view'),o=$('zoomed'),w=v.videoWidth,h=v.videoHeight;
+  if(!w)return;
+  if(o.width!==w||o.height!==h){o.width=w;o.height=h}
+  o.getContext('2d').drawImage(v,(w-w/zoom)/2,(h-h/zoom)/2,w/zoom,h/zoom,0,0,w,h);
+}
 function step(now){
   const dt=Math.min((now-last)/1000,.05);last=now;
   speed+=(target-speed)*Math.min(1,dt*6);
@@ -75,7 +90,8 @@ function step(now){
     const next=Math.min(maxZ,Math.max(minZ,zoom*Math.exp(speed*dt)));
     if(next!==zoom){zoom=next;$('zoom').textContent=zoom.toFixed(1)+'×';}
   }
-  if(track&&!busy&&maxZ>minZ&&Math.abs((track.getSettings().zoom||1)-zoom)>.005){
+  if(digital&&track)draw();
+  else if(track&&!busy&&maxZ>minZ&&Math.abs((track.getSettings().zoom||1)-zoom)>.005){
     busy=true;
     track.applyConstraints({advanced:[{zoom}]}).catch(()=>{}).finally(()=>busy=false);
   }
@@ -95,14 +111,8 @@ rocker.onpointermove=e=>{if(rocker.hasPointerCapture(e.pointerId))push(e)};
 rocker.onpointerup=rocker.onpointercancel=release;
 
 /* Signalling through ntfy.sh: one compressed offer out, one answer back. Video stays on Wi-Fi. */
-async function pack(text){
-  const s=new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
-  return btoa(String.fromCharCode(...new Uint8Array(await new Response(s).arrayBuffer())));
-}
-async function unpack(b64){
-  const bytes=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));
-  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
-}
+const pack=t=>btoa(String.fromCharCode(...pako.gzip(t)));
+const unpack=d=>pako.ungzip(Uint8Array.from(atob(d),c=>c.charCodeAt(0)),{to:'string'});
 function hangup(){clearTimeout(retry);clearTimeout(timer);events?.close();pc?.close();pc=null}
 function again(why){if(!wanted)return;say((why||'Connection toota')+'. Dobara koshish...');clearTimeout(retry);retry=setTimeout(connect,3000)}
 
@@ -134,7 +144,7 @@ async function connect(){
       if(to!==id||peer!==pc)return;
       events.close();
       stage='Server ka jawab aaya, par Wi-Fi par video nahi juda (E4)';
-      await peer.setRemoteDescription({type:'answer',sdp:await unpack(data)});
+      await peer.setRemoteDescription({type:'answer',sdp:unpack(data)});
       const p=sender.getParameters();
       if(p.encodings?.length){
         p.encodings[0].maxBitrate={480:2400000,720:4800000,1080:8000000}[$('quality').value];
@@ -142,7 +152,7 @@ async function connect(){
         sender.setParameters(p).catch(()=>{});
       }
     };
-    const sent=await fetch(topic+'-o',{method:'POST',body:id+' '+await pack(peer.localDescription.sdp)});
+    const sent=await fetch(topic+'-o',{method:'POST',body:id+' '+pack(peer.localDescription.sdp)});
     if(!sent.ok){stage='ntfy.sh ne message roka, error '+sent.status+' (E2)';throw 0}
     if(stage.includes('E1'))stage='Server se jawab nahi aaya (E3)';
   }catch(e){again(stage)}
@@ -182,7 +192,7 @@ $('save').onclick=async()=>{
 };
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){recorder?.stop();return}
-  if(track?.readyState==='ended')camera();
+  if(cam&&cam.getVideoTracks()[0].readyState==='ended')camera();
 });
 </script>
 </body>
