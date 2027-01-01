@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Gurdwara Camera</title>
+<style>
+:root{--ink:#000;--panel:rgba(12,20,45,.78);--text:#fff;--saffron:#ff9d1c;--rec:#e5323b}
+*{box-sizing:border-box;margin:0;font:600 15px -apple-system,sans-serif;color:var(--text);-webkit-user-select:none;user-select:none}
+body{background:var(--ink);overflow:hidden;position:fixed;inset:0}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.bar{position:absolute;left:env(safe-area-inset-left);right:env(safe-area-inset-right);display:flex;gap:8px;padding:8px;flex-wrap:wrap;align-items:center;justify-content:center}
+#top{top:env(safe-area-inset-top)}#bottom{bottom:env(safe-area-inset-bottom)}
+button,select,input,#status{background:var(--panel);border:1px solid #ffffff33;border-radius:8px;padding:10px 12px}
+input{width:11em;-webkit-user-select:text;user-select:text;font-size:16px}
+#live{background:var(--saffron);color:#000}
+#rec.on,#live.on{background:var(--rec);color:#fff}
+#rocker{position:absolute;right:calc(12px + env(safe-area-inset-right));top:50%;transform:translateY(-50%);width:56px;height:52%;background:var(--panel);border-radius:28px;touch-action:none}
+#knob{position:absolute;left:4px;top:calc(50% - 24px);width:48px;height:48px;border-radius:50%;background:var(--saffron)}
+#zoom{position:absolute;right:calc(12px + env(safe-area-inset-right));top:calc(24% - 34px);width:56px;text-align:center}
+</style>
+</head>
+<body>
+<video id="view" autoplay muted playsinline></video>
+<div class="bar" id="top">
+  <span id="status">Start camera dabaiye</span>
+  <select id="quality"><option value="720">720p</option><option value="1080" selected>1080p</option><option value="480">480p</option></select>
+  <select id="fps"><option>30</option><option>24</option></select>
+  <button id="flip">Front / back</button>
+  <button id="torch" hidden>Torch</button>
+</div>
+<div id="zoom">1.0×</div>
+<div id="rocker"><div id="knob"></div></div>
+<div class="bar" id="bottom">
+  <button id="start">Start camera</button>
+  <input id="code" placeholder="Server ka code" autocapitalize="off" autocorrect="off">
+  <button id="live">Go live</button>
+  <button id="rec">Record</button>
+  <button id="save" hidden>Save video</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const say=t=>$('status').textContent=t;
+let stream,track,pc,events,recorder,file,facing='environment',wanted=false,retry,timer;
+let zoom=1,minZ=1,maxZ=1,speed=0,target=0,busy=false,last=0;
+try{$('code').value=localStorage.getItem('code')||''}catch(e){}
+
+async function camera(){
+  const h=+$('quality').value;
+  stream?.getTracks().forEach(t=>t.stop());
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,
+      width:{ideal:h===480?854:h*16/9},height:{ideal:h},frameRate:{ideal:+$('fps').value}}});
+  }catch(e){say('Camera nahi khula. Safari me camera Allow kijiye');return false}
+  track=stream.getVideoTracks()[0];
+  track.contentHint='detail';
+  $('view').srcObject=stream;
+  const c=track.getCapabilities?.()||{};
+  minZ=c.zoom?.min||1;maxZ=Math.min(c.zoom?.max||1,8);zoom=Math.max(1,minZ);
+  $('zoom').textContent=zoom.toFixed(1)+'×';
+  $('rocker').hidden=maxZ<=minZ;
+  $('torch').hidden=!c.torch;
+  const sender=pc?.getSenders()[0];
+  if(sender)await sender.replaceTrack(track);
+  say(maxZ<=minZ?'Camera ready. Zoom ke liye iOS update kijiye':'Camera ready');
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  return true;
+}
+
+/* Rocker zoom: distance from the middle sets the speed, with gentle start and stop. */
+function step(now){
+  const dt=Math.min((now-last)/1000,.05);last=now;
+  speed+=(target-speed)*Math.min(1,dt*6);
+  if(track&&Math.abs(speed)>.01){
+    const next=Math.min(maxZ,Math.max(minZ,zoom*Math.exp(speed*dt)));
+    if(next!==zoom){zoom=next;$('zoom').textContent=zoom.toFixed(1)+'×';}
+  }
+  if(track&&!busy&&maxZ>minZ&&Math.abs((track.getSettings().zoom||1)-zoom)>.005){
+    busy=true;
+    track.applyConstraints({advanced:[{zoom}]}).catch(()=>{}).finally(()=>busy=false);
+  }
+  requestAnimationFrame(step);
+}
+requestAnimationFrame(step);
+const rocker=$('rocker'),knob=$('knob');
+function push(e){
+  const r=rocker.getBoundingClientRect(),half=r.height/2-28;
+  const v=Math.max(-1,Math.min(1,(r.top+r.height/2-e.clientY)/half));
+  knob.style.transform=`translateY(${-v*half}px)`;
+  target=Math.sign(v)*v*v*1.4;
+}
+function release(){target=0;knob.style.transform=''}
+rocker.onpointerdown=e=>{rocker.setPointerCapture(e.pointerId);push(e)};
+rocker.onpointermove=e=>{if(rocker.hasPointerCapture(e.pointerId))push(e)};
+rocker.onpointerup=rocker.onpointercancel=release;
+
+/* Signalling through ntfy.sh: one compressed offer out, one answer back. Video stays on Wi-Fi. */
+async function pack(text){
+  const s=new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+  return btoa(String.fromCharCode(...new Uint8Array(await new Response(s).arrayBuffer())));
+}
+async function unpack(b64){
+  const bytes=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+}
+function hangup(){clearTimeout(retry);clearTimeout(timer);events?.close();pc?.close();pc=null}
+function again(){if(!wanted)return;say('Dobara jud raha hai...');clearTimeout(retry);retry=setTimeout(connect,3000)}
+
+async function connect(){
+  hangup();
+  const code=$('code').value.trim().toLowerCase();
+  const topic='https://ntfy.sh/gurdwara-'+code;
+  const id=Math.random().toString(36).slice(2,10);
+  const peer=pc=new RTCPeerConnection({iceServers:[]});
+  const sender=peer.addTrack(track,stream);
+  peer.onconnectionstatechange=()=>{
+    if(peer!==pc)return;
+    if(peer.connectionState==='connected'){clearTimeout(timer);say('LIVE, server se juda hai')}
+    if(['failed','disconnected'].includes(peer.connectionState))again();
+  };
+  say('Server ko dhoondh raha hai...');
+  timer=setTimeout(again,15000);
+  try{
+    await peer.setLocalDescription(await peer.createOffer());
+    await new Promise(done=>{
+      peer.onicegatheringstatechange=()=>peer.iceGatheringState==='complete'&&done();
+      setTimeout(done,2000);
+    });
+    events=new EventSource(topic+'-a/sse');
+    await new Promise((ok,no)=>{events.onopen=ok;setTimeout(no,6000)});
+    events.onmessage=async m=>{
+      const [to,data]=JSON.parse(m.data).message.split(' ');
+      if(to!==id||peer!==pc)return;
+      events.close();
+      await peer.setRemoteDescription({type:'answer',sdp:await unpack(data)});
+      const p=sender.getParameters();
+      if(p.encodings?.length){
+        p.encodings[0].maxBitrate={480:2400000,720:4800000,1080:8000000}[$('quality').value];
+        p.degradationPreference='maintain-resolution';
+        sender.setParameters(p).catch(()=>{});
+      }
+    };
+    const sent=await fetch(topic+'-o',{method:'POST',body:id+' '+await pack(peer.localDescription.sdp)});
+    if(!sent.ok)throw 0;
+  }catch(e){again()}
+}
+
+$('start').onclick=async()=>{if(await camera())$('start').hidden=true};
+$('flip').onclick=()=>{if(recorder)return say('Pehle recording band kijiye');facing=facing==='user'?'environment':'user';camera()};
+$('quality').onchange=$('fps').onchange=()=>{if(recorder)return say('Agli baar ke liye: pehle recording band kijiye');if(track)camera()};
+let lit=false;
+$('torch').onclick=()=>track.applyConstraints({advanced:[{torch:lit=!lit}]});
+$('live').onclick=()=>{
+  if(!track)return say('Pehle Start camera dabaiye');
+  if(!$('code').value.trim())return say('Server ka code daaliye');
+  wanted=!wanted;
+  $('live').textContent=wanted?'Stop live':'Go live';
+  $('live').classList.toggle('on',wanted);
+  try{localStorage.setItem('code',$('code').value.trim())}catch(e){}
+  if(wanted)connect();else{hangup();say('Live band')}
+};
+$('rec').onclick=()=>{
+  if(recorder)return recorder.stop();
+  if(!track)return say('Pehle Start camera dabaiye');
+  if(file&&!confirm('Pichhli recording save nahi ki to mit jayegi. Aage badhein?'))return;
+  const type=MediaRecorder.isTypeSupported('video/mp4')?'video/mp4':'video/webm',parts=[];
+  recorder=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:8000000});
+  recorder.ondataavailable=e=>parts.push(e.data);
+  recorder.onstop=()=>{
+    file=new File(parts,'gurdwara-'+Date.now()+'.'+type.slice(6),{type});
+    recorder=null;$('rec').textContent='Record';$('rec').classList.remove('on');$('save').hidden=false;
+  };
+  recorder.start(1000);
+  $('save').hidden=true;$('rec').textContent='Stop recording';$('rec').classList.add('on');
+};
+$('save').onclick=async()=>{
+  if(navigator.canShare?.({files:[file]}))return navigator.share({files:[file]}).catch(()=>{});
+  const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=file.name;a.click();
+};
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){recorder?.stop();return}
+  if(track?.readyState==='ended')camera();
+});
+</script>
+</body>
+</html>
